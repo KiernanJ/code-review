@@ -242,7 +242,13 @@ if (startDir) {
   }
 }
 
-app.listen(PORT, HOST, () => {
+app.listen(PORT, HOST, (err) => {
+  if (err) {
+    console.error(err.code === 'EADDRINUSE'
+      ? `Port ${PORT} is already in use; the app may already be running (check for a suspended copy with \`jobs\`).\nTo run another copy, pick a different port: PORT=4318 code-review <folder>`
+      : `Could not start the server: ${err.message}`);
+    process.exit(1);
+  }
   const url = `http://localhost:${PORT}`;
   console.log(`Code review app running at ${url}`);
   console.log(root ? `Reviewing ${root}` : 'No repository given; choose one in the app.');

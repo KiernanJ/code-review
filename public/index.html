@@ -40,12 +40,13 @@
           <label class="reviewed-toggle" title="Mark this file as reviewed">
             <input type="checkbox" id="reviewed-check" disabled> Reviewed
           </label>
+          <span class="sep"></span>
+          <button id="btn-split" class="ghost" disabled title="Open this file in a new pane to the right (⌘\)">Split</button>
         </div>
       </div>
       <div class="banner hidden" id="file-banner"></div>
       <div class="editor-host">
-        <div id="editor" class="editor"></div>
-        <div id="diff-editor" class="editor hidden"></div>
+        <div id="panes" class="panes"></div>
         <div id="editor-empty" class="editor-empty">
           <div>
             <h2>Review code one file at a time</h2>
@@ -55,6 +56,7 @@
               <li>Select confusing lines and press <b>Explain selection</b>.</li>
               <li>Leave yourself notes, then tick <b>Reviewed</b>.</li>
             </ol>
+            <p class="muted">Each file opens in a tab. ⌘-click a file (or press <b>Split</b>) to view two files side by side, or drag files and tabs between panes.</p>
           </div>
         </div>
       </div>

@@ -57,8 +57,15 @@ export function renderTree(state) {
       if (isOpen) { closedDirs.add(p); openDirs.delete(p); } else { openDirs.add(p); closedDirs.delete(p); }
       renderTree(state);
     } else {
-      onOpen(row.dataset.path);
+      onOpen(row.dataset.path, { toSide: e.metaKey || e.ctrlKey });
     }
+  };
+  // Files can be dragged onto an editor pane (or its right edge, to split).
+  el.ondragstart = (e) => {
+    const row = e.target.closest('.tree-row.file');
+    if (!row) return;
+    e.dataTransfer.setData('application/x-review-path', row.dataset.path);
+    e.dataTransfer.effectAllowed = 'copy';
   };
 }
 
@@ -135,8 +142,9 @@ function fileRow(node, depth, state) {
   if (node.path === state.currentPath) row.classList.add('selected');
   row.style.setProperty('--depth', depth);
   row.dataset.path = node.path;
+  row.draggable = true;
   row.setAttribute('role', 'treeitem');
-  row.title = node.path + (status ? ` — ${STATUS_TEXT[status]}` : '');
+  row.title = `${node.path}${status ? ` — ${STATUS_TEXT[status]}` : ''}\n⌘-click to open beside the current file`;
 
   row.append(span('twisty', ''));
   if (status) {

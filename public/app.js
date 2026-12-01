@@ -1,6 +1,6 @@
 // Main wiring: repo selection, file loading, toolbar actions, live refresh.
 import { api } from './api.js';
-import * as editor from './editor.js';
+import { loadMonaco, languageFor, Workspace } from './editor.js';
 import { renderTree, onOpenFile } from './tree.js';
 import { initLayout, expandPanel } from './layout.js';
 import * as chat from './chat.js';
@@ -16,19 +16,30 @@ const state = {
   reviewed: {},
   filter: 'changed',
   query: '',
-  current: null, // { path, status, content, original, ... }
-  view: 'code',
   sideBySide: true,
   attachContext: true,
+  restoring: false,
 };
+
+let ws; // the editor panes and their tabs
 
 const MAX_CONTEXT_CHARS = 30000;
 const STATUS_WORD = { A: 'added', U: 'new', M: 'modified', D: 'deleted' };
 
+// The file in the focused tab: { path, view, status, content, binary, ... } or null.
+const current = () => ws?.active() ?? null;
+
 async function main() {
-  await editor.loadMonaco();
-  editor.createEditors($('editor'), $('diff-editor'));
-  initLayout(() => editor.layout());
+  await loadMonaco();
+  ws = new Workspace($('panes'), {
+    loadFile,
+    notesFor: (path) => notes.notesFor(path),
+    onChange: onWorkspaceChange,
+    onSelection: () => { state.attachContext = true; updateToolbar(); },
+    onExplainSelection: explainSelection,
+    onAddNote: addNote,
+  });
+  initLayout(() => {});
   wireToolbar();
   wireRepoBar();
   chat.initChat({
@@ -38,14 +49,11 @@ async function main() {
   });
   notes.initNotes({
     openFile: (path, start, end) => openFile(path, { startLine: start, endLine: end }),
-    onChange: () => syncNoteDecorations(),
+    onChange: () => ws.applyNotes(),
     askClaude: askAboutNote,
-    currentPath: () => state.current?.path,
+    currentPath: () => current()?.path,
   });
-  onOpenFile((path) => openFile(path));
-  editor.on('selection', () => { state.attachContext = true; updateToolbar(); });
-  editor.on('explainSelection', explainSelection);
-  editor.on('addNote', addNote);
+  onOpenFile((path, { toSide }) => openFile(path, { toSide }));
   listenForChanges();
 
   const info = await api.repo();
@@ -72,13 +80,12 @@ function wireRepoBar() {
     state.base = $('base-select').value;
     try { localStorage.setItem(`code-review.base:${state.repo.root}`, state.base); } catch { /* ignore */ }
     await refreshFiles();
-    if (state.current) await openFile(state.current.path, { keepView: true });
+    await ws.reload(); // what counts as "changed" may differ now
   });
 }
 
 async function showRepo(info) {
   state.repo = info;
-  state.current = null;
   $('repo-input').value = info.root;
   document.title = `${info.name} · Code Review`;
   rememberRecent(info.root);
@@ -104,12 +111,16 @@ async function showRepo(info) {
   state.base = savedBase && [...select.options].some((o) => o.value === savedBase) ? savedBase : 'HEAD';
   select.value = state.base;
 
-  editor.clear();
-  showEmpty(true);
-  updateToolbar();
+  hideBanner();
+  state.restoring = true;
+  ws.closeEverything();
   await refreshFiles({ pickFilter: true });
   notes.setReview(await api.review());
-  syncNoteDecorations();
+  // Reopen the tabs you had open last time in this repository.
+  const files = new Set(state.files);
+  await ws.restore(loadTabs(), (p) => files.has(p));
+  state.restoring = false;
+  onWorkspaceChange();
   await chat.loadHistory();
 }
 
@@ -124,7 +135,7 @@ async function refreshFiles({ pickFilter = false } = {}) {
 }
 
 function renderFiles() {
-  renderTree({ ...state, currentPath: state.current?.path });
+  renderTree({ ...state, currentPath: current()?.path });
   const changed = Object.keys(state.changes);
   const done = changed.filter((p) => state.reviewed[p] && !state.reviewed[p].stale).length;
   const prog = $('review-progress');
@@ -144,104 +155,75 @@ function setFilter(filter) {
 
 // ---------- Opening files ----------
 
-async function openFile(path, { startLine, endLine, keepView = false } = {}) {
-  if (!state.repo) return;
+// Fetch a file plus its older version (when it has changed) for a tab.
+async function loadFile(path, { quiet = false } = {}) {
   const status = state.changes[path] || null;
-  let file;
   try {
-    file = await api.file(path, state.base, status);
+    const file = await api.file(path, state.base, status);
+    return { ...file, status };
   } catch (err) {
-    showBanner(`Couldn't open ${path}: ${err.message}`);
-    return;
+    if (!quiet) showBanner(`Couldn't open ${path}: ${err.message}`);
+    return null;
   }
-  const isNewFile = !state.current || state.current.path !== path;
-  state.current = { ...file, status };
-
-  if (file.binary || file.tooLarge) {
-    editor.clear();
-    showEmpty(false);
-    showBanner(file.binary ? `${path} is a binary file and can't be shown.` : `${path} is too large to show here (over 2 MB).`);
-  } else {
-    hideBanner();
-    showEmpty(false);
-    const original = file.original ? file.original.content : '';
-    editor.showFile({ path, content: file.content, original, keepView: keepView && !isNewFile });
-    if (isNewFile && !keepView) {
-      // Modified or deleted files open on their changes; everything else on the code.
-      setView(status === 'M' || status === 'D' ? 'changes' : 'code');
-    } else {
-      setView(state.view);
-    }
-    if (path.endsWith('.ipynb')) showBanner('Notebook shown as a script: cells are separated by "# %%" lines.');
-  }
-  setCrumb(path, status);
-  syncNoteDecorations();
-  notes.render();
-  renderFiles();
-  updateToolbar();
-  if (startLine) setTimeout(() => editor.revealLines(startLine, endLine || startLine), 50);
 }
 
-function setCrumb(path, status) {
+function openFile(path, { startLine, endLine, toSide = false } = {}) {
+  if (!state.repo) return;
+  return ws.open(path, { target: toSide ? 'side' : 'active', startLine, endLine });
+}
+
+// Called whenever the focused pane, tab, or view changes.
+function onWorkspaceChange() {
+  if (state.restoring) return;
+  const cur = current();
+  $('editor-empty').classList.toggle('hidden', !ws.isEmpty());
+  setCrumb(cur);
+  state.attachContext = true;
+  updateToolbar();
+  renderFiles();
+  notes.render();
+  saveTabs();
+}
+
+function setCrumb(cur) {
   const crumb = $('crumb');
-  const parts = path.split('/');
+  if (!cur) {
+    crumb.textContent = 'Open a file from the list on the right';
+    crumb.title = '';
+    return;
+  }
+  const parts = cur.path.split('/');
   const file = parts.pop();
+  const extra = [cur.status ? STATUS_WORD[cur.status] : '', cur.path.endsWith('.ipynb') ? 'notebook shown as a script, cells start with # %%' : '']
+    .filter(Boolean).join(' · ');
   crumb.replaceChildren(
     document.createTextNode(parts.length ? `${parts.join('/')}/` : ''),
     Object.assign(document.createElement('b'), { textContent: file }),
-    document.createTextNode(status ? `  — ${STATUS_WORD[status]}` : ''),
+    document.createTextNode(extra ? `  — ${extra}` : ''),
   );
-  crumb.title = path;
+  crumb.title = cur.path;
 }
 
-function setView(view) {
-  const hasChanges = Boolean(state.current?.status);
-  if (view === 'changes' && !hasChanges) view = 'code';
-  state.view = view;
-  $('editor').classList.toggle('hidden', view !== 'code');
-  $('diff-editor').classList.toggle('hidden', view !== 'changes');
-  $('diff-layout').classList.toggle('hidden', view !== 'changes');
-  for (const b of $('view-toggle').querySelectorAll('button')) {
-    b.classList.toggle('active', b.dataset.view === view);
-    if (b.dataset.view === 'changes') {
-      b.disabled = !hasChanges;
-      b.title = hasChanges ? 'Show only what changed' : 'This file has no changes';
-    }
-  }
-  editor.setMode(view);
-  editor.layout();
-}
-
-function showEmpty(show) { $('editor-empty').classList.toggle('hidden', !show); }
-
-function showBanner(text, action) {
+function showBanner(text) {
   const b = $('file-banner');
-  b.replaceChildren(document.createTextNode(text));
-  if (action) {
-    const btn = Object.assign(document.createElement('button'), { textContent: action.label, className: 'ghost' });
-    btn.addEventListener('click', action.run);
-    b.append(btn);
-  }
+  b.textContent = text;
   b.classList.remove('hidden');
 }
 function hideBanner() { $('file-banner').classList.add('hidden'); }
-
-function syncNoteDecorations() {
-  editor.setNotes(state.current ? notes.notesFor(state.current.path) : []);
-}
 
 // ---------- Toolbar ----------
 
 function wireToolbar() {
   $('view-toggle').addEventListener('click', (e) => {
     const b = e.target.closest('button[data-view]');
-    if (b && !b.disabled) setView(b.dataset.view);
+    if (b && !b.disabled) ws.setView(b.dataset.view);
   });
   $('diff-layout').addEventListener('click', () => {
     state.sideBySide = !state.sideBySide;
-    editor.setSideBySide(state.sideBySide);
+    ws.setSideBySide(state.sideBySide);
     $('diff-layout').textContent = state.sideBySide ? 'Inline' : 'Side by side';
   });
+  $('btn-split').addEventListener('click', () => ws.splitRight());
   $('file-filter').addEventListener('click', (e) => {
     const b = e.target.closest('button[data-filter]');
     if (!b) return;
@@ -250,8 +232,9 @@ function wireToolbar() {
   });
   $('file-search').addEventListener('input', (e) => { state.query = e.target.value; renderFiles(); });
   $('reviewed-check').addEventListener('change', async (e) => {
-    if (!state.current) return;
-    const data = await api.setReviewed(state.current.path, e.target.checked);
+    const cur = current();
+    if (!cur) return;
+    const data = await api.setReviewed(cur.path, e.target.checked);
     state.reviewed = data.reviewed;
     renderFiles();
   });
@@ -265,9 +248,20 @@ function wireToolbar() {
 }
 
 function updateToolbar() {
-  const cur = state.current;
+  const cur = current();
   const viewable = cur && !cur.binary && !cur.tooLarge;
-  const sel = viewable ? editor.getSelection() : null;
+  const sel = viewable ? ws.getSelection() : null;
+  const view = viewable ? cur.view : 'code';
+
+  for (const b of $('view-toggle').querySelectorAll('button')) {
+    b.classList.toggle('active', b.dataset.view === view);
+    if (b.dataset.view === 'changes') {
+      b.disabled = !viewable || !cur.status;
+      b.title = cur?.status ? 'Show only what changed' : 'This file has no changes';
+    }
+  }
+  $('diff-layout').classList.toggle('hidden', view !== 'changes');
+  $('btn-split').disabled = !cur || !ws.canSplit();
   $('btn-explain-file').disabled = !viewable || cur.status === 'D';
   $('btn-explain-changes').disabled = !viewable || !cur.status;
   $('btn-explain-selection').disabled = !sel;
@@ -284,22 +278,25 @@ function updateToolbar() {
   $('context-chip').title = ctx ? 'This will be attached to your next question. Click × to leave it off.' : '';
 }
 
-// What the chat attaches to a typed question: the open file, plus the selection if any.
+// What the chat attaches to a typed question: the focused file, plus the selection if any.
+// Other files open in tabs are mentioned so you can ask how they relate.
 function currentContext() {
-  const cur = state.current;
+  const cur = current();
   if (!cur || cur.binary || cur.tooLarge) return null;
-  const sel = editor.getSelection();
-  const lang = editor.languageFor(cur.path);
+  const sel = ws.getSelection();
+  const lang = languageFor(cur.path);
   const where = cur.status ? ` (this file is ${STATUS_WORD[cur.status]} compared with ${baseDescription()})` : '';
+  const others = [...ws.openPaths()].filter((p) => p !== cur.path);
+  const alsoOpen = others.length ? `\nI also have these files open in other tabs: ${others.map((p) => `\`${p}\``).join(', ')}.` : '';
   if (sel) {
     return {
       label: `${cur.path} lines ${sel.startLine}–${sel.endLine}`,
-      prompt: `[Context from the review app] I have \`${cur.path}\` open${where} and selected lines ${sel.startLine}–${sel.endLine}:\n\`\`\`${lang}\n${clip(sel.text)}\n\`\`\``,
+      prompt: `[Context from the review app] I have \`${cur.path}\` open${where} and selected lines ${sel.startLine}–${sel.endLine}:\n\`\`\`${lang}\n${clip(sel.text)}\n\`\`\`${alsoOpen}`,
     };
   }
   return {
     label: cur.path,
-    prompt: `[Context from the review app] I have \`${cur.path}\` open${where}. Read it if you need to.`,
+    prompt: `[Context from the review app] I have \`${cur.path}\` open${where}. Read it if you need to.${alsoOpen}`,
   };
 }
 
@@ -312,10 +309,10 @@ function baseDescription() {
 // ---------- Claude quick actions ----------
 
 function explainSelection() {
-  const cur = state.current;
-  const sel = editor.getSelection();
+  const cur = current();
+  const sel = ws.getSelection();
   if (!cur || !sel) return;
-  const lang = editor.languageFor(cur.path);
+  const lang = languageFor(cur.path);
   expandPanel('chat');
   chat.send({
     display: `Explain lines ${sel.startLine}–${sel.endLine}`,
@@ -325,7 +322,7 @@ function explainSelection() {
 }
 
 function explainFile() {
-  const cur = state.current;
+  const cur = current();
   if (!cur) return;
   expandPanel('chat');
   chat.send({
@@ -336,7 +333,7 @@ function explainFile() {
 }
 
 async function explainChanges() {
-  const cur = state.current;
+  const cur = current();
   if (!cur?.status) return;
   const diff = await api.diff(cur.path, state.base, cur.status);
   expandPanel('chat');
@@ -367,7 +364,7 @@ async function tourChanges() {
 }
 
 function askAboutNote(note) {
-  const lang = editor.languageFor(note.file);
+  const lang = languageFor(note.file);
   expandPanel('chat');
   chat.send({
     display: `About my note: "${truncate(note.text, 80)}"`,
@@ -377,9 +374,9 @@ function askAboutNote(note) {
 }
 
 function addNote() {
-  const cur = state.current;
+  const cur = current();
   if (!cur) return;
-  const range = editor.currentLineRange();
+  const range = ws.currentLineRange();
   if (!range) return;
   notes.startLineNote({ file: cur.path, startLine: range.startLine, endLine: range.endLine, snippet: range.text });
 }
@@ -392,16 +389,18 @@ function listenForChanges() {
   const changedPaths = new Set();
   events.onmessage = (e) => {
     const ev = JSON.parse(e.data);
-    if (ev.type === 'repo-changed') { api.repo().then((info) => info.root && showRepo(info)); return; }
+    if (ev.type === 'repo-changed') {
+      api.repo().then((info) => info.root && info.root !== state.repo?.root && showRepo(info));
+      return;
+    }
     if (ev.type !== 'files-changed') return;
     ev.paths.forEach((p) => changedPaths.add(p));
     clearTimeout(timer);
     timer = setTimeout(async () => {
-      const touchedCurrent = state.current && changedPaths.has(state.current.path);
+      const paths = [...changedPaths];
       changedPaths.clear();
       await refreshFiles();
-      if (touchedCurrent) {
-        await openFile(state.current.path, { keepView: true });
+      if (await ws.reload(paths)) {
         showBanner('This file just changed on disk and has been reloaded.');
         setTimeout(hideBanner, 4000);
       }
@@ -424,6 +423,14 @@ function clip(text) {
 }
 
 function truncate(s, n) { return s.length > n ? `${s.slice(0, n - 1)}…` : s; }
+
+function saveTabs() {
+  if (!state.repo) return;
+  try { localStorage.setItem(`code-review.tabs:${state.repo.root}`, JSON.stringify(ws.serialize())); } catch { /* ignore */ }
+}
+function loadTabs() {
+  try { return JSON.parse(localStorage.getItem(`code-review.tabs:${state.repo.root}`)); } catch { return null; }
+}
 
 function loadRecent() {
   try { return JSON.parse(localStorage.getItem('code-review.recent')) || []; } catch { return []; }

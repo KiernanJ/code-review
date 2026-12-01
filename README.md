@@ -42,6 +42,18 @@ A typical review:
 
 Files reload automatically when the agent edits them while you're reviewing.
 
+### Tabs and split panes
+
+- Every file you open gets a tab. Close a tab with × or a middle-click.
+- **Split** (or ⌘\\) opens the current file in a new pane to the right, up to three panes.
+  ⌘-click a file in the list to open it in the pane beside the current one.
+- Drag tabs to reorder them or move them between panes. Drag a tab or a file from the list
+  onto the right edge of a pane to open it in a new pane.
+- The toolbar, **Explain** buttons and chat attachment act on the pane you last clicked in
+  (its tab is underlined). When you type a question, Claude is also told which other files
+  you have open, so you can ask how they relate.
+- Open tabs and panes are remembered per project and come back when you reopen the app.
+
 ## Where things are saved
 
 Everything is stored in the reviewed project under `.review/`:
