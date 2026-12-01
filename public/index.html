@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Code Review</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%23c2622d'/%3E%3Cpath d='M5 5 2.5 8 5 11M11 5l2.5 3L11 11' stroke='white' stroke-width='1.6' fill='none' stroke-linecap='round'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">Code Review</div>
+    <form id="repo-form" class="repo-form">
+      <input id="repo-input" list="recent-repos" placeholder="/path/to/repository" spellcheck="false" autocomplete="off">
+      <datalist id="recent-repos"></datalist>
+      <button type="submit">Open</button>
+    </form>
+    <label class="base-select" title="Which version to compare the current files against">
+      Compare with
+      <select id="base-select"></select>
+    </label>
+    <span id="branch" class="muted"></span>
+  </header>
+
+  <main class="layout" id="layout">
+    <section class="left" id="left">
+      <div class="editor-toolbar">
+        <div id="crumb" class="crumb muted">Open a file from the list on the right</div>
+        <div class="toolbar-actions">
+          <div class="segmented" id="view-toggle" role="tablist" aria-label="View">
+            <button data-view="code" class="active" role="tab">Code</button>
+            <button data-view="changes" role="tab">Changes</button>
+          </div>
+          <button id="diff-layout" class="ghost hidden" title="Switch between side-by-side and inline changes">Inline</button>
+          <span class="sep"></span>
+          <button id="btn-explain-file" class="ghost" disabled title="Ask Claude for a plain-English walkthrough of this file">Explain file</button>
+          <button id="btn-explain-changes" class="ghost" disabled title="Ask Claude to explain what changed in this file">Explain changes</button>
+          <button id="btn-explain-selection" class="ghost" disabled title="Select some lines first (⌘⇧E)">Explain selection</button>
+          <button id="btn-add-note" class="ghost" disabled title="Add a note on the selected lines">Add note</button>
+          <label class="reviewed-toggle" title="Mark this file as reviewed">
+            <input type="checkbox" id="reviewed-check" disabled> Reviewed
+          </label>
+        </div>
+      </div>
+      <div class="banner hidden" id="file-banner"></div>
+      <div class="editor-host">
+        <div id="editor" class="editor"></div>
+        <div id="diff-editor" class="editor hidden"></div>
+        <div id="editor-empty" class="editor-empty">
+          <div>
+            <h2>Review code one file at a time</h2>
+            <ol>
+              <li>Pick a file on the right. Files the agent changed are marked <span class="badge M">M</span> or <span class="badge A">A</span>.</li>
+              <li>Switch to <b>Changes</b> to see only what's different.</li>
+              <li>Select confusing lines and press <b>Explain selection</b>.</li>
+              <li>Leave yourself notes, then tick <b>Reviewed</b>.</li>
+            </ol>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <div class="gutter gutter-v" data-split="main" title="Drag to resize"></div>
+
+    <aside class="right" id="right">
+      <section class="panel" id="panel-files" data-panel="files">
+        <header class="panel-head">
+          <button class="collapse" aria-label="Collapse">▾</button>
+          <h3>Files</h3>
+          <div class="progress" id="review-progress" title="Changed files you have marked as reviewed"></div>
+          <div class="segmented small" id="file-filter">
+            <button data-filter="changed" class="active">Changed</button>
+            <button data-filter="all">All</button>
+          </div>
+        </header>
+        <div class="panel-body">
+          <input id="file-search" class="search" placeholder="Filter files…" spellcheck="false">
+          <div id="tree" class="tree" role="tree"></div>
+        </div>
+      </section>
+
+      <div class="gutter gutter-h" data-split="files-chat"></div>
+
+      <section class="panel" id="panel-chat" data-panel="chat">
+        <header class="panel-head">
+          <button class="collapse" aria-label="Collapse">▾</button>
+          <h3>Claude</h3>
+          <select id="model-select" class="small-select" title="Model">
+            <option value="">Default model</option>
+            <option value="sonnet">Sonnet</option>
+            <option value="opus">Opus</option>
+            <option value="haiku">Haiku</option>
+          </select>
+          <button id="btn-overview" class="ghost small" title="Ask Claude for a tour of everything that changed">Tour all changes</button>
+          <button id="btn-new-chat" class="ghost small" title="Start a fresh conversation">New chat</button>
+        </header>
+        <div class="panel-body chat-body">
+          <div id="messages" class="messages">
+            <div class="chat-hint muted">Ask anything about the code. Claude can read files in this repository but can't change them.</div>
+          </div>
+          <form id="chat-form" class="chat-form">
+            <div id="context-chip" class="context-chip hidden">
+              <span id="context-label"></span>
+              <button type="button" id="context-clear" aria-label="Don't attach">×</button>
+            </div>
+            <div class="chat-input-row">
+              <textarea id="chat-input" rows="2" placeholder="Ask about this code…  (Enter to send, Shift+Enter for newline)"></textarea>
+              <button type="submit" id="chat-send">Send</button>
+            </div>
+          </form>
+        </div>
+      </section>
+
+      <div class="gutter gutter-h" data-split="chat-notes"></div>
+
+      <section class="panel" id="panel-notes" data-panel="notes">
+        <header class="panel-head">
+          <button class="collapse" aria-label="Collapse">▾</button>
+          <h3>Notes</h3>
+          <div class="segmented small" id="notes-tabs">
+            <button data-tab="general" class="active">General</button>
+            <button data-tab="lines">On lines <span id="line-note-count" class="count"></span></button>
+          </div>
+          <span id="notes-status" class="muted small-text"></span>
+        </header>
+        <div class="panel-body">
+          <textarea id="general-notes" class="notes-text" placeholder="Notes to yourself: questions, things to check, follow-ups…  Saved automatically to .review/ in the repo."></textarea>
+          <div id="line-notes" class="line-notes hidden">
+            <form id="line-note-form" class="line-note-form hidden">
+              <div class="muted" id="line-note-target"></div>
+              <textarea id="line-note-text" rows="3" placeholder="What do you want to remember about these lines?"></textarea>
+              <div class="row">
+                <button type="submit">Save note</button>
+                <button type="button" class="ghost" id="line-note-cancel">Cancel</button>
+              </div>
+            </form>
+            <div id="line-note-list"></div>
+            <div id="line-notes-empty" class="muted chat-hint">Select lines in the editor and press <b>Add note</b> to pin a note to them.</div>
+          </div>
+        </div>
+      </section>
+    </aside>
+  </main>
+
+  <script src="/vendor/marked/marked.umd.js"></script>
+  <script src="/vendor/dompurify/purify.min.js"></script>
+  <script src="/vendor/monaco/vs/loader.js"></script>
+  <script type="module" src="/app.js"></script>
+</body>
+</html>
